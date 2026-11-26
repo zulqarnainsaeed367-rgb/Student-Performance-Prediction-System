@@ -134,7 +134,7 @@ if TF_OK:
 print(f"Models loaded: {list(MODELS.keys()) or 'none'}")
 
 # ─────────────────────────────────────────────────────────────────────────────
-# 3. Preprocessing helper
+# 3. Preprocessi help 
 # ─────────────────────────────────────────────────────────────────────────────
 _CAT_COLS = ['gender', 'region', 'highest_education', 'imd_band', 'age_band', 'disability']
 _NUM_COLS = ['num_of_prev_attempts', 'studied_credits', 'avg_score',
