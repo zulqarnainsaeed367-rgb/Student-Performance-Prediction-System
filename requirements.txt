@@ -1,0 +1,8 @@
+Flask>=3.0,<4.0
+matplotlib>=3.8,<4.0
+numpy>=1.26,<2.2
+pandas>=2.1,<4.0
+scikit-learn>=1.4,<2.0
+seaborn>=0.13,<1.0
+tensorflow==2.21.0
+tf-keras==2.21.0

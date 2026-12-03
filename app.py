@@ -1,12 +1,11 @@
 """
-app.py – Flask prediction server
-Adds /shap and /fairness endpoints that serve pre-computed results.
-Prediction behaviour is unchanged.
+app.py – Flask prediction server and frontend
+Serves sequence-model predictions and pre-computed analysis endpoints.
 
 FIXED:
   - All paths resolved relative to this file's directory so the app works
     regardless of the working directory from which it is launched.
-  - Graceful /predict when preprocessors are missing (clear error message).
+  - Missing preprocessors are rebuilt from the included studentInfo.csv.
   - /health reports detailed load status.
   - CORS header added so browser-based frontends can call the API.
 """
@@ -14,11 +13,17 @@ FIXED:
 import os
 import sys
 import pickle
+import logging
 import numpy as np
 import pandas as pd
-from flask import Flask, request, jsonify, make_response
+from flask import Flask, request, jsonify, make_response, send_from_directory
+from sklearn.preprocessing import LabelEncoder, StandardScaler
 import warnings
 warnings.filterwarnings('ignore')
+
+for _stream in (sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        _stream.reconfigure(encoding="utf-8", errors="replace")
 
 # ── Resolve project root relative to this file ────────────────────────────────
 BASE_DIR    = os.path.dirname(os.path.abspath(__file__))
@@ -26,7 +31,15 @@ MODEL_DIR   = os.path.join(BASE_DIR, "models")
 PREPROC_DIR = os.path.join(BASE_DIR, "preprocessors")
 RESULTS_DIR = os.path.join(BASE_DIR, "results")
 PLOT_DIR    = os.path.join(BASE_DIR, "plots")
-DATA_PATH   = os.path.join(BASE_DIR, "data") + os.sep
+MODEL_NAMES = ["LSTM", "Bi-LSTM", "GRU", "CNN-LSTM"]
+_models_in_model_dir = any(
+    os.path.isfile(os.path.join(MODEL_DIR, f"{name}.keras")) for name in MODEL_NAMES
+)
+_models_in_project_root = any(
+    os.path.isfile(os.path.join(BASE_DIR, f"{name}.keras")) for name in MODEL_NAMES
+)
+if not _models_in_model_dir and _models_in_project_root:
+    MODEL_DIR = BASE_DIR
 
 os.makedirs(RESULTS_DIR, exist_ok=True)
 os.makedirs(PLOT_DIR,    exist_ok=True)
@@ -49,14 +62,17 @@ def after_request(response):
 def options_handler(path):
     return _add_cors(make_response("", 204))
 
+@app.route("/", methods=["GET"])
+def index():
+    return send_from_directory(BASE_DIR, "main.html")
+
 # ─────────────────────────────────────────────────────────────────────────────
 # 1. Load preprocessors
 # ─────────────────────────────────────────────────────────────────────────────
 LOAD_ERRORS = []
 
-scaler              = None
 label_encoders      = None
-static_feature_cols = None
+demo_scaler         = None
 MAX_SEQ_LEN         = None
 n_features          = None
 
@@ -64,10 +80,8 @@ print(f"[app.py] BASE_DIR = {BASE_DIR}")
 print("Loading preprocessors…")
 
 _preproc_files = {
-    "static_scaler.pkl":      "scaler",
     "label_encoders.pkl":     "label_encoders",
-    "static_feature_cols.pkl":"static_feature_cols",
-    "seq_params.pkl":         "seq_params",
+    "demo_scaler.pkl":        "demo_scaler",
 }
 
 _loaded = {}
@@ -75,8 +89,7 @@ for fname, key in _preproc_files.items():
     fpath = os.path.join(PREPROC_DIR, fname)
     if not os.path.exists(fpath):
         msg = f"Missing: {fpath}"
-        LOAD_ERRORS.append(msg)
-        print(f"  ❌ {msg}")
+        print(f"  ⚠️  {msg} (will rebuild from studentInfo.csv when possible)")
     else:
         try:
             with open(fpath, "rb") as f:
@@ -87,27 +100,62 @@ for fname, key in _preproc_files.items():
             LOAD_ERRORS.append(msg)
             print(f"  ❌ {msg}")
 
-if "scaler"              in _loaded: scaler              = _loaded["scaler"]
 if "label_encoders"      in _loaded: label_encoders      = _loaded["label_encoders"]
-if "static_feature_cols" in _loaded: static_feature_cols = _loaded["static_feature_cols"]
-if "seq_params"          in _loaded:
-    MAX_SEQ_LEN = _loaded["seq_params"]["max_seq_len"]
-    n_features  = _loaded["seq_params"]["n_features"]
+if "demo_scaler"         in _loaded: demo_scaler         = _loaded["demo_scaler"]
 
-preprocessors_ok = all(
-    v is not None for v in [scaler, label_encoders, static_feature_cols, MAX_SEQ_LEN, n_features]
-)
+_CAT_COLS = ['gender', 'region', 'highest_education', 'imd_band', 'age_band', 'disability']
+_NUM_COLS = ['num_of_prev_attempts', 'studied_credits']
+
+if label_encoders is None or demo_scaler is None:
+    student_info_path = os.path.join(BASE_DIR, "studentInfo.csv")
+    if os.path.isfile(student_info_path):
+        try:
+            student_info = pd.read_csv(student_info_path)
+            if label_encoders is None:
+                label_encoders = {}
+                for col in _CAT_COLS:
+                    values = student_info[col].fillna(student_info[col].mode().iloc[0]).astype(str)
+                    encoder = LabelEncoder()
+                    encoder.fit(values)
+                    label_encoders[col] = encoder
+            if demo_scaler is None:
+                train_rows = student_info[
+                    student_info["final_result"].isin(["Pass", "Distinction", "Fail", "Withdrawn"])
+                ]
+                numeric_values = train_rows[_NUM_COLS].apply(pd.to_numeric, errors="coerce")
+                demo_scaler = StandardScaler().fit(numeric_values.dropna())
+            print("  ✅ Rebuilt missing categorical encoders and demographics scaler from studentInfo.csv")
+            os.makedirs(PREPROC_DIR, exist_ok=True)
+            for fname, key, value in [
+                ("label_encoders.pkl", "label_encoders", label_encoders),
+                ("demo_scaler.pkl", "demo_scaler", demo_scaler),
+            ]:
+                if key not in _loaded:
+                    try:
+                        with open(os.path.join(PREPROC_DIR, fname), "wb") as f:
+                            pickle.dump(value, f)
+                        print(f"  ✅ Saved {fname}")
+                    except OSError as e:
+                        msg = f"Could not save {fname}: {e}"
+                        LOAD_ERRORS.append(msg)
+                        print(f"  ⚠️  {msg}")
+        except Exception as e:
+            LOAD_ERRORS.append(f"Could not rebuild preprocessors from studentInfo.csv: {e}")
+            print(f"  ❌ {LOAD_ERRORS[-1]}")
+
+preprocessors_ok = label_encoders is not None and demo_scaler is not None
 print("✅ Preprocessors ready." if preprocessors_ok else "⚠️  Preprocessors incomplete — /predict may fail.")
 
 # ─────────────────────────────────────────────────────────────────────────────
 # 2. Load models
 # ─────────────────────────────────────────────────────────────────────────────
 MODELS = {}
-MODEL_NAMES = ["LSTM", "Bi-LSTM", "GRU", "CNN-LSTM"]
 
 print("Loading models…")
-# Import TF once, quietly
-os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "3")
+# Load the included Keras 2 models using the matching legacy Keras API.
+os.environ["TF_CPP_MIN_LOG_LEVEL"] = "3"
+os.environ["TF_USE_LEGACY_KERAS"] = "1"
+logging.getLogger("tensorflow").setLevel(logging.ERROR)
 try:
     import tensorflow as tf
     tf.get_logger().setLevel("ERROR")
@@ -124,7 +172,19 @@ if TF_OK:
             print(f"  ⚠️  {name}.keras not found at {path}")
         else:
             try:
-                MODELS[name] = tf.keras.models.load_model(path)
+                model = tf.keras.models.load_model(path, compile=False)
+                input_shape = model.input_shape
+                if isinstance(input_shape, list):
+                    raise ValueError("Expected a single sequence input")
+                model_seq_len, model_features = input_shape[1:3]
+                if model_seq_len is None or model_features is None:
+                    raise ValueError(f"Model input shape must be fixed, got {input_shape}")
+                if MAX_SEQ_LEN is None:
+                    MAX_SEQ_LEN = int(model_seq_len)
+                    n_features = int(model_features)
+                elif MAX_SEQ_LEN != model_seq_len or n_features != model_features:
+                    raise ValueError(f"Model input shape differs from loaded models: {input_shape}")
+                MODELS[name] = model
                 print(f"  ✅ {name}")
             except Exception as e:
                 msg = f"Model load error {name}: {e}"
@@ -134,41 +194,80 @@ if TF_OK:
 print(f"Models loaded: {list(MODELS.keys()) or 'none'}")
 
 # ─────────────────────────────────────────────────────────────────────────────
-# 3. Preprocessi help 
+# 3. Preprocessing helper
 # ─────────────────────────────────────────────────────────────────────────────
-_CAT_COLS = ['gender', 'region', 'highest_education', 'imd_band', 'age_band', 'disability']
-_NUM_COLS = ['num_of_prev_attempts', 'studied_credits', 'avg_score',
-             'submission_count', 'total_clicks', 'active_days', 'engagement_ratio']
-
-def preprocess_static(data: dict) -> np.ndarray:
+def preprocess_sequence(data: dict) -> np.ndarray:
     """
-    Convert raw JSON dict to a scaled static feature array (1, n_features).
+    Convert profile and daily activity data to the training sequence shape.
     Raises RuntimeError if preprocessors are not loaded.
     """
-    if not preprocessors_ok:
+    if not preprocessors_ok or MAX_SEQ_LEN is None or n_features is None:
         raise RuntimeError(
-            "Preprocessors not loaded. Ensure the preprocessors/ directory exists "
-            "next to app.py and contains the required .pkl files."
+            "Preprocessors or model input dimensions are unavailable. Ensure studentInfo.csv "
+            "or the preprocessors/ artifacts exist next to app.py."
         )
 
-    row = {}
+    if n_features < 3 + len(_CAT_COLS) + len(_NUM_COLS):
+        raise RuntimeError(f"Model expects {n_features} features; the sequence requires 11.")
+
+    daily_data = data.get("daily_data")
+    if not isinstance(daily_data, list):
+        raise ValueError("'daily_data' must be a list of daily activity records.")
+    if any(not isinstance(entry, dict) for entry in daily_data):
+        raise ValueError("Each daily_data entry must be an object.")
+    if not daily_data or all(
+        float(entry.get("sum_click") or 0) == 0
+        and float(entry.get("activity_count") or 0) == 0
+        and entry.get("score") in (None, "")
+        for entry in daily_data
+    ):
+        daily_data = [{
+            "day": 0,
+            "sum_click": data.get("total_clicks", 0),
+            "activity_count": 0,
+            "score": data.get("avg_score", 0),
+        }]
+
+    daily_by_day = {}
+    for entry in daily_data:
+        day = int(entry.get("day", 0))
+        score = entry.get("score")
+        previous = daily_by_day.get(day, (0.0, 0.0, None))
+        daily_by_day[day] = (
+            previous[0] + float(entry.get("sum_click") or 0),
+            previous[1] + float(entry.get("activity_count") or 0),
+            previous[2] if score in (None, "") else float(score),
+        )
+
+    X = np.zeros((1, MAX_SEQ_LEN, n_features), dtype=np.float32)
+    sequence_length = 0
+    if daily_by_day:
+        first_day = min(daily_by_day)
+        last_day = min(max(daily_by_day), first_day + MAX_SEQ_LEN - 1)
+        sequence_length = last_day - first_day + 1
+        last_score = 0.0
+        for index, day in enumerate(range(first_day, last_day + 1)):
+            clicks, activities, score = daily_by_day.get(day, (0.0, 0.0, None))
+            if score is not None:
+                last_score = score
+            X[0, index, :3] = [clicks, activities, last_score]
+
+    demo_values = []
     for col in _CAT_COLS:
         val = str(data.get(col, ""))
         le  = label_encoders.get(col)
         if le is not None:
             known = set(le.classes_)
             val   = val if val in known else le.classes_[0]
-            row[col] = int(le.transform([val])[0])
+            demo_values.append(float(le.transform([val])[0]))
         else:
-            row[col] = 0
+            demo_values.append(0.0)
 
-    for col in _NUM_COLS:
-        row[col] = float(data.get(col, 0))
+    numeric_values = [[float(data.get(col, 0)) for col in _NUM_COLS]]
+    demo_values.extend(demo_scaler.transform(numeric_values)[0].tolist())
+    X[0, :sequence_length, 3:3 + len(demo_values)] = demo_values
 
-    df_row = pd.DataFrame([row])[static_feature_cols]
-    df_row = df_row.copy()
-    df_row[_NUM_COLS] = scaler.transform(df_row[_NUM_COLS])
-    return df_row.values.astype(np.float32)
+    return X
 
 # ─────────────────────────────────────────────────────────────────────────────
 # 4. /predict  (POST)
@@ -198,8 +297,11 @@ def predict():
       { "model": str, "prediction": 0|1, "probability": float, "label": str }
     """
     try:
-        data       = request.get_json(force=True, silent=True) or {}
-        model_name = str(data.get("model", "ANN")).upper()
+        payload = request.get_json(force=True, silent=True) or {}
+        data = payload.get("data", payload)
+        if not isinstance(data, dict):
+            return jsonify({"error": "'data' must be an object."}), 400
+        model_name = str(payload.get("model", data.get("model", "LSTM")))
 
         if not MODELS:
             return jsonify({
@@ -214,15 +316,7 @@ def predict():
             }), 400
 
         mdl = MODELS[model_name]
-        X_static = preprocess_static(data)          # (1, n_static_features)
-
-        if model_name == "ANN":
-            X = X_static
-        else:
-            # Sequence models: broadcast static features over time dimension
-            X = np.zeros((1, MAX_SEQ_LEN, n_features), dtype=np.float32)
-            F = min(X_static.shape[1], n_features)
-            X[0, :, :F] = X_static[0, :F]
+        X = preprocess_sequence(data)
 
         prob = float(mdl.predict(X, verbose=0)[0][0])
         pred = int(prob > 0.5)
@@ -236,6 +330,8 @@ def predict():
 
     except RuntimeError as e:
         return jsonify({"error": str(e)}), 503
+    except (TypeError, ValueError) as e:
+        return jsonify({"error": str(e)}), 400
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
@@ -388,6 +484,6 @@ if __name__ == "__main__":
     port = int(os.environ.get("PORT", 5000))
     print(f"\n🚀 Flask app starting on http://0.0.0.0:{port}")
     print(f"   BASE_DIR : {BASE_DIR}")
-    print(f"   Endpoints: GET /health  GET /models  GET /shap  GET /fairness")
+    print(f"   Endpoints: GET /  GET /health  GET /models  GET /shap  GET /fairness")
     print(f"              POST /predict")
     app.run(host="0.0.0.0", port=port, debug=False)
